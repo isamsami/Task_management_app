@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'task.dart';
 import 'new_task_screen.dart';
-import 'task.png';
 
 void main() {
   runApp(const MyApp());
