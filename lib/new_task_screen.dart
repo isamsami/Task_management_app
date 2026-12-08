@@ -1,8 +1,15 @@
+import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 import 'task.dart';
+import 'database_helper.dart';
 
 class NewTaskScreen extends StatefulWidget {
-  const NewTaskScreen({super.key});
+  final Task? existingTask;
+
+  const NewTaskScreen({super.key, this.existingTask});
 
   @override
   State<NewTaskScreen> createState() => _NewTaskScreenState();
@@ -12,23 +19,71 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
   final _titleController = TextEditingController();
   final _dateController = TextEditingController();
   final _descController = TextEditingController();
+  final _picker = ImagePicker();
 
   String? _titleError;
-  Color _selectedColour = const Color(0xFFFFF59D); // Soft Yellow default
+  Color _selectedColour = const Color(0xFFFFF59D);
+  String? _imagePath;
+  StreamSubscription<AccelerometerEvent>? _accelSub;
+  DateTime _lastTiltTime = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // Four distinct pastel/card colours to choose from (requirement: at least 3)
   final _colourOptions = [
-  {'name': 'Yellow', 'color': const Color(0xFFFFF59D)},
-  {'name': 'Orange', 'color': const Color(0xFFFFCC80)},
-  {'name': 'Blue', 'color': const Color(0xFF90CAF9)},
-  {'name': 'Green', 'color': const Color(0xFFA5D6A7)},
+    {'name': 'Yellow', 'color': const Color(0xFFFFF59D)},
+    {'name': 'Orange', 'color': const Color(0xFFFFCC80)},
+    {'name': 'Blue', 'color': const Color(0xFF90CAF9)},
+    {'name': 'Green', 'color': const Color(0xFFA5D6A7)},
   ];
+
+  bool get _isEditing => widget.existingTask != null;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isEditing) {
+      final t = widget.existingTask!;
+      _titleController.text = t.title;
+      _dateController.text = t.deadline;
+      _descController.text = t.description;
+      _selectedColour = t.colour;
+      _imagePath = t.img;
+    }
+
+    // Sensor 1: Accelerometer tilt left (x > 6.5) resets form inputs
+    _accelSub = accelerometerEventStream().listen((event) {
+      if (event.x > 6.5 &&
+          DateTime.now().difference(_lastTiltTime).inSeconds >= 2) {
+        _lastTiltTime = DateTime.now();
+        if (!mounted) return;
+        setState(() {
+          _titleController.clear();
+          _dateController.clear();
+          _descController.clear();
+          _imagePath = null;
+          _titleError = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Tilt detected: Form cleared')),
+        );
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _accelSub?.cancel();
     _titleController.dispose();
     _dateController.dispose();
     _descController.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickImage(ImageSource source) async {
+    final picked = await _picker.pickImage(source: source, imageQuality: 80);
+    if (picked != null) {
+      setState(() {
+        _imagePath = picked.path;
+      });
+    }
   }
 
   Future<void> _pickDate() async {
@@ -48,7 +103,7 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
     }
   }
 
-  void _saveTask() {
+  Future<void> _saveTask() async {
     final title = _titleController.text.trim();
     if (title.isEmpty) {
       setState(() {
@@ -57,22 +112,61 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
       return;
     }
 
-    final newTask = Task(
+    final task = Task(
+      id: widget.existingTask?.id,
       title: title,
       deadline: _dateController.text.trim(),
       description: _descController.text.trim(),
       colour: _selectedColour,
+      img: _imagePath,
     );
 
-    // Return the created Task to the Home screen
-    Navigator.pop(context, newTask);
+    if (_isEditing) {
+      await DatabaseHelper.instance.updateTask(task);
+    } else {
+      await DatabaseHelper.instance.insertTask(task);
+    }
+
+    if (mounted) Navigator.pop(context, true);
+  }
+
+  void _confirmDelete() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Task'),
+        content: Text('Delete "${widget.existingTask!.title}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () async {
+              await DatabaseHelper.instance
+                  .deleteTask(widget.existingTask!.id!);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) Navigator.pop(context, true);
+            },
+            child: const Text('Delete', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('New Task'),
+        title: Text(_isEditing ? 'Edit Task' : 'New Task'),
+        actions: [
+          if (_isEditing)
+            IconButton(
+              icon: const Icon(Icons.delete),
+              onPressed: _confirmDelete,
+            ),
+        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16.0),
@@ -87,9 +181,7 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
                 errorText: _titleError,
               ),
               onChanged: (_) {
-                if (_titleError != null) {
-                  setState(() => _titleError = null);
-                }
+                if (_titleError != null) setState(() => _titleError = null);
               },
             ),
             const SizedBox(height: 16),
@@ -116,6 +208,43 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
             ),
             const SizedBox(height: 20),
             const Text(
+              'Task Photo (Optional)',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: () => _pickImage(ImageSource.gallery),
+                    icon: const Icon(Icons.photo_library),
+                    label: const Text('Gallery'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: () => _pickImage(ImageSource.camera),
+                    icon: const Icon(Icons.camera_alt),
+                    label: const Text('Camera'),
+                  ),
+                ),
+              ],
+            ),
+            if (_imagePath != null && File(_imagePath!).existsSync()) ...[
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.file(
+                  File(_imagePath!),
+                  height: 180,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
+            const Text(
               'Task Colour',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
@@ -136,11 +265,7 @@ class _NewTaskScreenState extends State<NewTaskScreen> {
                     color: isSelected ? Colors.black87 : Colors.transparent,
                     width: 2,
                   ),
-                  onSelected: (_) {
-                    setState(() {
-                      _selectedColour = color;
-                    });
-                  },
+                  onSelected: (_) => setState(() => _selectedColour = color),
                 );
               }).toList(),
             ),
